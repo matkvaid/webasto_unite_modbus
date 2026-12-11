@@ -10,6 +10,7 @@ import logging
 from typing import Any
 
 from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.exceptions import ModbusException
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -20,6 +21,7 @@ from homeassistant.const import (
     UnitOfTime,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -154,7 +156,30 @@ SENSOR_UNITS = {
     "meter_reading": UnitOfEnergy.KILO_WATT_HOUR,
     "charged_energy": UnitOfEnergy.KILO_WATT_HOUR,
     "session_duration": UnitOfTime.SECONDS,
+    "failsafe_timeout": UnitOfTime.SECONDS,
 }
+
+# Errors which mean the connection to the charger does not work
+_COMMUNICATION_ERRORS = (ModbusException, asyncio.TimeoutError, OSError)
+
+
+def decode_string(registers: list[int]) -> str:
+    """Decode a text field of the charger.
+
+    The charger stores one UTF-16 character per register, high byte first.
+    A reader which takes each byte as a character gets a NUL byte before
+    every character. Text with two characters per register is accepted
+    as well.
+    """
+    raw = b"".join((item & 0xFFFF).to_bytes(2, "big") for item in registers)
+    if any(raw) and not any(raw[0::2]):
+        text = raw.decode("utf-16-be", errors="ignore")
+    elif any(raw) and not any(raw[1::2]):
+        text = raw.decode("utf-16-le", errors="ignore")
+    else:
+        text = raw.decode("utf-8", errors="ignore")
+    # The text ends at the first NUL character; the rest is padding
+    return text.split("\x00", 1)[0].strip()
 
 
 class WebastoUniteCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -169,6 +194,8 @@ class WebastoUniteCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._unit_id = entry.data[CONF_UNIT_ID]
         self._keep_alive_task: asyncio.Task | None = None
+        # Addresses of registers the charger refused to read
+        self._rejected_addresses: set[int] = set()
         
         # Determine Modbus keyword at initialization for thread safety
         self._modbus_unit_keyword = self._detect_modbus_unit_keyword()
@@ -244,20 +271,40 @@ class WebastoUniteCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch latest data from charger."""
-        if not self.client.connected:
-            connected = await self.client.connect()
-            if not connected:
-                raise UpdateFailed("Could not connect to Webasto Unite")
-            # Start keep-alive task on successful connection
-            await self.async_start_keep_alive()
-
         data: dict[str, Any] = {
             "last_update": dt_util.utcnow().isoformat(),
         }
+        rejected: set[int] = set()
 
-        for register in REGISTER_MAP:
-            raw_value = await self._read_register(register)
-            data[register.key] = self._decode_value(raw_value, register)
+        try:
+            if not self.client.connected:
+                connected = await self.client.connect()
+                if not connected:
+                    raise UpdateFailed("Could not connect to Webasto Unite")
+                # Start keep-alive task on successful connection
+                await self.async_start_keep_alive()
+
+            for register in REGISTER_MAP:
+                raw_value = await self._read_register(register)
+                if raw_value is None:
+                    rejected.add(register.address)
+                    data[register.key] = None
+                    continue
+                data[register.key] = self._decode_value(raw_value, register)
+        except _COMMUNICATION_ERRORS as err:
+            raise UpdateFailed(f"Error communicating with Webasto Unite: {err}") from err
+
+        if len(rejected) == len(REGISTER_MAP):
+            raise UpdateFailed("Webasto Unite refused to read every register")
+
+        # One register the charger does not support must not stop the others.
+        # Report each such register once.
+        for address in sorted(rejected - self._rejected_addresses):
+            _LOGGER.warning(
+                "Webasto Unite refused to read register %s. Its entity has no value",
+                address,
+            )
+        self._rejected_addresses = rejected
 
         return data
 
@@ -277,8 +324,11 @@ class WebastoUniteCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             return result_kwargs, unit_id
 
-    async def _read_register(self, register: RegisterDef) -> list[int]:
-        """Read a register from the device."""
+    async def _read_register(self, register: RegisterDef) -> list[int] | None:
+        """Read a register from the device.
+
+        Returns None when the charger answers with a Modbus exception.
+        """
         count = register.count
         # Use two registers for 32-bit values
         if register.data_type == "uint32":
@@ -301,7 +351,8 @@ class WebastoUniteCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 result = await self.client.read_input_registers(**kwargs)
 
         if result.isError():
-            raise UpdateFailed(f"Read error at register {register.address}: {result}")
+            _LOGGER.debug("Read error at register %s: %s", register.address, result)
+            return None
 
         return result.registers
 
@@ -312,13 +363,8 @@ class WebastoUniteCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return None
             value = (registers[0] << 16) + registers[1]
         elif register.data_type == "string":
-            chars: list[int] = []
-            for item in registers:
-                chars.append((item >> 8) & 0xFF)
-                chars.append(item & 0xFF)
-            value = bytes(chars).decode("utf-8", errors="ignore").strip("\x00 ")
             # Return string directly without scaling
-            return value
+            return decode_string(registers)
         else:
             value = registers[0] if registers else None
 
@@ -326,24 +372,34 @@ class WebastoUniteCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return None
 
         # Apply scaling only to numeric values
-        return value * register.scale
+        if register.scale == 1.0:
+            return value * register.scale
+        # Round away binary noise such as 1234.5000000000002
+        return round(value * register.scale, 3)
 
     async def async_write_holding_register(self, address: int, value: int) -> None:
         """Write a holding register."""
-        if not self.client.connected:
-            connected = await self.client.connect()
-            if not connected:
-                raise UpdateFailed("Could not connect to Webasto Unite")
-
         kwargs, positional_unit = self._get_modbus_call_kwargs(
             address=address, value=value
         )
-        if positional_unit is not None:
-            result = await self.client.write_register(positional_unit, **kwargs)
-        else:
-            result = await self.client.write_register(**kwargs)
+        try:
+            if not self.client.connected:
+                connected = await self.client.connect()
+                if not connected:
+                    raise HomeAssistantError("Could not connect to Webasto Unite")
+
+            if positional_unit is not None:
+                result = await self.client.write_register(positional_unit, **kwargs)
+            else:
+                result = await self.client.write_register(**kwargs)
+        except _COMMUNICATION_ERRORS as err:
+            raise HomeAssistantError(
+                f"Could not write register {address} of Webasto Unite: {err}"
+            ) from err
         if result.isError():
-            raise UpdateFailed(f"Write error at register {address}: {result}")
+            raise HomeAssistantError(
+                f"Webasto Unite refused value {value} for register {address}: {result}"
+            )
 
         await self.async_request_refresh()
 

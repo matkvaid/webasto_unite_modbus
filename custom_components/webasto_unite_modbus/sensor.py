@@ -336,6 +336,9 @@ class WebastoUniteSensor(CoordinatorEntity[WebastoUniteCoordinator], SensorEntit
                 self._attr_device_class = SensorDeviceClass.POWER
             elif unit == UnitOfEnergy.KILO_WATT_HOUR:
                 self._attr_device_class = SensorDeviceClass.ENERGY
+                # Home Assistant does not accept "measurement" for energy.
+                # The meter counts up; the session energy restarts at zero.
+                self._attr_state_class = SensorStateClass.TOTAL_INCREASING
             elif unit == UnitOfTime.SECONDS:
                 self._attr_device_class = SensorDeviceClass.DURATION
 
