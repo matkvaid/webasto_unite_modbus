@@ -228,6 +228,19 @@ async def test_refused_cable_register_is_unknown_not_off(hass, unite):
     await _unload(hass, entry)
 
 
+async def test_code_without_a_meaning_is_unknown_not_off(hass, unite):
+    """A code the charger's documentation does not name says nothing about the vehicle."""
+    unite.input[1004] = 4
+    unite.input[1001] = 7
+    entry = await _setup(hass, unite)
+
+    assert _state(hass, entry, "binary_sensor", "vehicle_connected").state == "unknown"
+    assert _state(hass, entry, "binary_sensor", "vehicle_charging").state == "unknown"
+    # The text sensors pass the code through as it is.
+    assert _state(hass, entry, "sensor", "cable_state").state not in ("Cable Only", "Disconnected")
+    await _unload(hass, entry)
+
+
 async def test_lost_connection_makes_binary_sensors_unavailable(hass, unite):
     """While the charger does not answer, the state is unavailable, not off."""
     unite.input[1004] = 2

@@ -21,7 +21,7 @@ from homeassistant.components.binary_sensor import (
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import WebastoUniteCoordinator
+from .coordinator import CABLE_STATE, CHARGING_STATE, WebastoUniteCoordinator
 
 # Cable state codes (register 1004) with a vehicle at the other end of the cable
 CABLE_STATES_WITH_VEHICLE = (2, 3)
@@ -35,7 +35,9 @@ class WebastoUniteBinarySensorDescription(BinarySensorEntityDescription):
 
     # Key of the register value in the coordinator data
     register_key: str
-    # Turns the raw register code into on or off
+    # The codes this register is known to use
+    known_codes: frozenset[int]
+    # Turns a known register code into on or off
     is_on_fn: Callable[[Any], bool]
 
 
@@ -45,6 +47,7 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[WebastoUniteBinarySensorDescription, ...] = (
         name="Vehicle Connected",
         device_class=BinarySensorDeviceClass.PLUG,
         register_key="cable_state",
+        known_codes=frozenset(CABLE_STATE),
         is_on_fn=lambda code: code in CABLE_STATES_WITH_VEHICLE,
     ),
     WebastoUniteBinarySensorDescription(
@@ -52,6 +55,7 @@ BINARY_SENSOR_DESCRIPTIONS: tuple[WebastoUniteBinarySensorDescription, ...] = (
         name="Vehicle Charging",
         device_class=BinarySensorDeviceClass.BATTERY_CHARGING,
         register_key="charging_state",
+        known_codes=frozenset(CHARGING_STATE),
         is_on_fn=lambda code: code == CHARGING_STATE_CHARGING,
     ),
 )
@@ -87,12 +91,13 @@ class WebastoUniteBinarySensor(
 
     @property
     def is_on(self) -> bool | None:
-        """Return the state, or None while the charger gives no value.
+        """Return the state, or None while the charger gives no usable value.
 
-        A register the charger refuses to read must show as unknown, not
-        as off: "off" would tell a listener that the vehicle was unplugged.
+        A register the charger refuses to read, or a code this integration
+        has no meaning for, must show as unknown, not as off: "off" would
+        tell a listener that the vehicle was unplugged.
         """
         code = self.coordinator.data.get(self.entity_description.register_key)
-        if code is None:
+        if code not in self.entity_description.known_codes:
             return None
         return self.entity_description.is_on_fn(code)
