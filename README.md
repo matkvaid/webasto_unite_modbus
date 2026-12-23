@@ -18,17 +18,21 @@ without a reading.
 
 ## Use with an OCPP bridge
 
-An OCPP bridge such as
-[hass-v2c-ocpp-bridge](https://github.com/sannylabs/hass-v2c-ocpp-bridge)
-reads four values from Home Assistant. This integration provides all four.
+The [Webasto Unite OCPP Bridge](https://github.com/matkvaid/hass-webasto-ocpp-bridge)
+reports charging sessions to an OCPP backend such as CircleLink. It reads four
+values from this integration and finds them on its own.
 
 | Bridge field | Entity of this integration | Unit |
 |---|---|---|
 | Car connected | Vehicle Connected | on/off |
 | Charging | Vehicle Charging | on/off |
-| Session energy | Charged Energy | kWh |
-| Charge power | Active Power Total | W |
+| Lifetime energy | Meter Reading | kWh |
+| Charging power | Active Power Total | W |
 
-Charged Energy is the charger's session counter in steps of 0.001 kWh. It
-falls to zero at unplug. Meter Reading is the charger's lifetime meter in
-steps of 0.1 kWh.
+Meter Reading is the charger's lifetime meter in steps of 0.1 kWh. The bridge
+counts a session as the meter at unplug minus the meter at plug-in.
+
+Charged Energy is the charger's own counter in steps of 0.001 kWh. On the
+charger this was tested with (firmware 3.187), it starts again with each
+charge and falls to zero at unplug. One plug-in with several charges then
+shows only the last one. Use it for display, not for totals.
