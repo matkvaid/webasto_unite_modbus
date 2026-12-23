@@ -14,4 +14,4 @@ DEFAULT_UNIT_ID = 255
 DEFAULT_SCAN_INTERVAL = 10
 
 # Platforms exposed by the integration
-PLATFORMS = ["sensor", "number", "switch"]
+PLATFORMS = ["binary_sensor", "sensor", "number", "switch"]
