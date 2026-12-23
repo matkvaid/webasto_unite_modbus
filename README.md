@@ -29,6 +29,6 @@ reads four values from Home Assistant. This integration provides all four.
 | Session energy | Charged Energy | kWh |
 | Charge power | Active Power Total | W |
 
-Charged Energy restarts at zero each time the charger starts a charge and
+Charged Energy is the charger's session counter in steps of 0.001 kWh. It
 falls to zero at unplug. Meter Reading is the charger's lifetime meter in
 steps of 0.1 kWh.
