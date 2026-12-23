@@ -173,3 +173,71 @@ async def test_failsafe_timeout_has_unit(hass, unite):
     state = _state(hass, entry, "number", "failsafe_timeout")
     assert state.attributes["unit_of_measurement"] == "s"
     await _unload(hass, entry)
+
+
+@pytest.mark.parametrize(
+    ("cable_state", "charging_state", "connected", "charging"),
+    [
+        (0, 0, "off", "off"),  # no cable
+        (1, 0, "off", "off"),  # cable without a vehicle
+        (2, 0, "on", "off"),  # vehicle plugged in, not charging
+        (3, 1, "on", "on"),  # vehicle locked and charging
+    ],
+)
+async def test_vehicle_binary_sensors(
+    hass, unite, cable_state, charging_state, connected, charging
+):
+    """The cable and charging codes are shown as on/off entities."""
+    unite.input[1004] = cable_state
+    unite.input[1001] = charging_state
+    entry = await _setup(hass, unite)
+
+    state = _state(hass, entry, "binary_sensor", "vehicle_connected")
+    assert state.state == connected
+    assert state.attributes["device_class"] == "plug"
+    state = _state(hass, entry, "binary_sensor", "vehicle_charging")
+    assert state.state == charging
+    assert state.attributes["device_class"] == "battery_charging"
+    await _unload(hass, entry)
+
+
+async def test_vehicle_binary_sensors_follow_the_charger(hass, unite):
+    """A new poll moves the binary sensors with the charger."""
+    entry = await _setup(hass, unite)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    assert _state(hass, entry, "binary_sensor", "vehicle_connected").state == "off"
+
+    unite.input[1004] = 2
+    unite.input[1001] = 1
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert _state(hass, entry, "binary_sensor", "vehicle_connected").state == "on"
+    assert _state(hass, entry, "binary_sensor", "vehicle_charging").state == "on"
+    await _unload(hass, entry)
+
+
+async def test_refused_cable_register_is_unknown_not_off(hass, unite):
+    """A register without a value must not look like an unplugged vehicle."""
+    unite.input[1004] = 2
+    unite.fail_read_addresses = {1004}
+    entry = await _setup(hass, unite)
+
+    assert _state(hass, entry, "binary_sensor", "vehicle_connected").state == "unknown"
+    assert _state(hass, entry, "binary_sensor", "vehicle_charging").state == "off"
+    await _unload(hass, entry)
+
+
+async def test_lost_connection_makes_binary_sensors_unavailable(hass, unite):
+    """While the charger does not answer, the state is unavailable, not off."""
+    unite.input[1004] = 2
+    entry = await _setup(hass, unite)
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    assert _state(hass, entry, "binary_sensor", "vehicle_connected").state == "on"
+
+    unite.fail_read_addresses = set(range(7000))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert _state(hass, entry, "binary_sensor", "vehicle_connected").state == "unavailable"
+    await _unload(hass, entry)
